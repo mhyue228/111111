@@ -1,0 +1,16 @@
+# config.py - Smart Parking configuration
+# IMPORTANT: Do NOT commit this file to version control
+
+WIFI_SSID = "Xiaomi_mhyue"
+WIFI_PASSWORD = "owen933133"
+THINGSBOARD_TOKEN = "zvijd436v33muq5umb2v"
+
+TRIG_PIN = 4
+ECHO_PIN = 27
+DISTANCE_THRESHOLD_CM = 80
+PUBLISH_INTERVAL_SEC = 5
+PROXY_IP = "192.168.31.213"
+PROXY_PORT = 5000
+WATCHDOG_TIMEOUT_MS = 30000
+SLEEP_DURATION_MS = 60000
+ENABLE_DEEP_SLEEP = False
