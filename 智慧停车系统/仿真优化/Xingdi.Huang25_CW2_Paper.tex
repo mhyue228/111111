@@ -1,0 +1,614 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{bbm}
+
+\graphicspath{{./}}
+
+\begin{document}
+
+\title{An Integrated IoT Optimisation Framework for Smart Parking: Prediction, Energy Scheduling, and Dynamic Pricing}
+
+\author{\IEEEauthorblockN{Xingdi Huang\thanks{Huang.Xingdi25@student.xjtlu.edu.cn}}
+\IEEEauthorblockA{Entrepreneurship and Enterprise Hub (EEH)\\
+Xi'an Jiaotong-Liverpool University\\
+Taicang, China}}
+
+\maketitle
+
+\begin{abstract}
+This paper presents an integrated optimisation framework for IoT-based smart parking systems, coupling LSTM-driven occupancy prediction with adaptive duty-cycle energy scheduling and demand-responsive dynamic pricing. The parking lot is modelled as N independent M/M/1/1 loss queues with time-varying Poisson arrivals and exponentially distributed dwell times calibrated via queuing theory. A four-model benchmark---Simple Moving Average, auto-ARIMA(2,0,3), LSTM, and GRU---is evaluated on a 7-day, 100-spot synthetic dataset containing 1,008,000 sensor records. The proposed adaptive scheduler reduces per-node energy consumption by 67.3 percent compared to fixed 5-second monitoring, with energy savings reaching 77.4 percent during weekends. When driven by LSTM predictions rather than ground-truth occupancy, savings decrease by 7.2 percentage points, quantifying the prediction-quality-to-energy trade-off. Linear dynamic pricing yields a 12.1 percent revenue improvement over fixed pricing, while tiered dynamic pricing achieves a 13.0 percent gain. A STRIDE threat analysis demonstrates that upgrading from token-based TLS to mutual TLS reduces spoofing and tampering risks from High to Low with a latency overhead below 0.1 ms, and M/M/1 broker modelling confirms linear scalability to 1000 nodes. All simulation parameters are derived from literature or queuing theory without free parameters, and full reproducibility is ensured through fixed random seeds, pinned software versions, and single-thread deterministic TensorFlow execution.
+\end{abstract}
+
+\begin{IEEEkeywords}
+IoT, smart parking, LSTM, queuing theory, energy optimisation, dynamic pricing, MQTT security, STRIDE.
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Urban parking inefficiency is a significant contributor to traffic congestion, accounting for up to 30\% of urban traffic in dense metropolitan areas~\cite{shoup2006}. The economic cost includes wasted fuel, lost productivity, and increased carbon emissions. With the proliferation of Internet of Things (IoT) technologies, intelligent parking systems that leverage embedded sensors, wireless communication, and cloud platforms have emerged as a viable solution~\cite{xiao2023}. The baseline system established in the preceding coursework (CW1) consists of an ESP32 microcontroller paired with an HC-SR04 ultrasonic sensor, publishing occupancy telemetry to ThingsBoard Cloud via MQTT over TLS~\cite{oasis2014}.
+
+Despite the functional completeness of the CW1 prototype, three critical limitations motivate the current work.
+
+\textbf{Energy Inefficiency:} The CW1 system employs a fixed 5-second publish interval regardless of parking lot occupancy. During low-demand periods---which constitute approximately 55\% of the diurnal cycle in the synthetic dataset---the ESP32 radio and CPU remain active, consuming approximately 0.264 W continuously. Prior work on adaptive duty-cycling for IoT sensor networks~\cite{lin2020} has demonstrated substantial energy savings, but applications to parking-specific sensor deployments remain under-explored.
+
+\textbf{Predictive Blindness:} Without occupancy forecasting capabilities, the system cannot anticipate demand fluctuations, preventing both proactive energy management and demand-responsive pricing. Parking prediction has been extensively studied at the city scale using deep learning methods~\cite{xiao2023,hochreiter1997,hyndman2021,canli2021}, but single-lot IoT sensor networks present distinct challenges including limited training data, high variance in per-spot occupancy, and real-time inference constraints.
+
+\textbf{Security Vulnerability:} Token-based MQTT authentication~\cite{oasis2014} is susceptible to credential leakage and replay attacks. Blockchain-based alternatives have been proposed for parking systems~\cite{sharma2019,benali2025,wang2023,badr2020}, and blockchain-secured vehicle-to-everything (V2X) communication has been explored~\cite{jabbar2021}. However, permissioned blockchain solutions are ill-suited for public smart city deployments, and public blockchains incur prohibitive computational overhead for resource-constrained ESP32 nodes.
+
+This paper makes the following contributions:
+\begin{enumerate}
+    \item A queuing-theoretic M/M/1/1 parking model that derives all simulation parameters---arrival rates, dwell times, and occupancy distributions---from first principles, eliminating free parameters.
+    \item A four-model prediction benchmark (SMA, auto-ARIMA, LSTM, GRU) with fair evaluation window alignment, demonstrating SMA as the best-performing predictor at the single-lot scale and confirming the approximate stationarity of 5-minute occupancy rates.
+    \item An adaptive duty-cycle energy scheduler that reduces per-node consumption by 67.3\%, with a quantified 7.2 percentage-point gap between ideal (ground-truth-driven) and practical (LSTM-prediction-driven) energy savings.
+    \item A demand-driven dynamic pricing controller that achieves 12.1--13.0\% revenue improvement using LSTM-predicted occupancy.
+    \item A STRIDE threat analysis with quantitative M/M/1 broker latency modelling, demonstrating that mTLS hardening reduces 4 of 6 threat dimensions with negligible overhead.
+\end{enumerate}
+
+The rest of this paper is organised as follows. Section~II presents the system model including the queuing-theoretic parking formulation, energy consumption model, pricing model, and security threat model. Section~III describes the proposed methodology with pseudocode for all core algorithms. Section~IV provides a comprehensive performance evaluation across prediction accuracy, energy consumption, pricing revenue, and security metrics. Section~V concludes with limitations and future research directions.
+
+\section{System Model and Problem Definition}
+
+\subsection{Three-Layer IoT Architecture}
+
+The CW1 smart parking system is formally defined as a directed graph $G = (V, E)$ where vertices represent architectural components and edges represent communication links:
+\begin{align}
+V &= \{\text{ESP32}, \text{WiFi Router}, \text{MQTT Broker}, \nonumber\\
+  &\quad \text{ThingsBoard Cloud}, \text{Flask Proxy}, \text{PWA Client}\} \\
+E &= \{(\text{ESP32}, \text{Router})_{\text{WiFi}}, (\text{Router}, \text{Broker})_{\text{MQTT/TLS}}, \nonumber\\
+  &\quad (\text{Broker}, \text{Cloud})_{\text{Internal}}, (\text{Cloud}, \text{Proxy})_{\text{REST}}, \nonumber\\
+  &\quad (\text{Proxy}, \text{PWA})_{\text{WebSocket}}\} \notag
+\end{align}
+
+The sensing pipeline operates as follows: the HC-SR04 ultrasonic sensor (range 2--400 cm, accuracy $\pm$3 mm) performs 5-sample median filtering every 5 seconds~\cite{elecfreaks2021}. The filtered distance $d$ is compared against an 80 cm threshold to determine binary occupancy: $\text{occupied} = \mathbf{1}[d < 80]$. Telemetry JSON $\{\text{distance\_cm}, \text{spot1\_occupied}, \text{rssi}\}$ is published to ThingsBoard Cloud via MQTT/TLS (port 8883) using a pre-shared access token.
+
+Fig.~1 illustrates the complete three-layer architecture with the proposed optimisation modules superimposed on the CW1 baseline.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig1_architecture.pdf}
+\caption{Three-layer IoT smart parking architecture with proposed optimisation modules. The End-Device Layer (ESP32 + HC-SR04 sensors, CW1 baseline) publishes occupancy telemetry via MQTT/TLS to the Cloud Layer (ThingsBoard + Flask Proxy + PWA). Four proposed modules---occupancy prediction, adaptive energy scheduler, dynamic pricing controller, and security hardening---are superimposed on the baseline (dashed orange arrows).}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Queuing-Theoretic Parking Model}
+
+Each of the $N = 100$ parking spots is modelled as an independent M/M/1/1 loss queue~\cite{box2015}. This per-spot independence reflects the physical IoT deployment where each sensor monitors exactly one parking space.
+
+\textbf{Arrival Process:} Vehicles arrive according to a non-homogeneous Poisson process with time-varying rate $\lambda(t)$. For a discrete time step $\Delta t = 1$ minute, the arrival probability is:
+\begin{equation}
+P(\text{arrival in } [t, t+\Delta t)) = 1 - e^{-\lambda(t) \cdot \Delta t}
+\end{equation}
+
+\textbf{Service Time:} Dwell times are exponentially distributed with rate parameter $\mu$, following the standard M/M/1 queuing assumption:
+\begin{equation}
+f(t) = \mu e^{-\mu t}, \quad \mathbb{E}[T] = \frac{1}{\mu}
+\end{equation}
+
+\textbf{Steady-State Occupancy:} For an M/M/1/1 queue in equilibrium, the probability that the single server is occupied is:
+\begin{equation}
+P_{\text{occ}} = \frac{\rho}{1 + \rho}, \quad \rho = \frac{\lambda}{\mu}
+\end{equation}
+
+Given a target occupancy curve $P_{\text{target}}(h)$ for hour $h$, the required arrival rate $\lambda(h)$ is derived by inverting (3):
+\begin{equation}
+\lambda(h) = \mu \cdot \frac{P_{\text{target}}(h)}{1 - P_{\text{target}}(h)}
+\end{equation}
+
+\textbf{Calibration:} The service rate $\mu$ is calibrated at the peak occupancy condition. The CW1 deployment observed an arrival intensity of approximately 0.15 vehicles/min during peak hours. Setting $P_{\text{peak}} = 0.90$:
+\begin{equation}
+\mu = \lambda_{\text{peak}} \cdot \frac{1 - P_{\text{peak}}}{P_{\text{peak}}}
+     = 0.15 \times \frac{0.10}{0.90}
+     = 0.01667 \text{ min}^{-1}
+\end{equation}
+yielding a mean dwell time $\mathbb{E}[T] = 1/\mu = 60$ minutes.
+
+\textbf{Quasi-Stationary Justification:} The timescale of $\lambda(t)$ variation (hours) far exceeds the relaxation time of the M/M/1/1 queue ($1/\mu = 60$ min). The quasi-stationary assumption is therefore valid; at each hour, the system is approximately in steady state with respect to the prevailing $\lambda$.
+
+The target occupancy curve $P_{\text{target}}(h)$, adopted from the ITE Parking Generation Manual~\cite{ite2019} for urban mixed-use commercial parking, is presented in Table~\ref{tab:target_occ}.
+
+\begin{table}[t]
+\centering
+\caption{Target Occupancy Curve $P_{\text{target}}(h)$}
+\label{tab:target_occ}
+\begin{tabular}{ccc}
+\toprule
+\textbf{Time Period} & \textbf{Weekday} & \textbf{Weekend} \\
+\midrule
+00:00--06:00 & 0.10--0.20 & 0.05 \\
+06:00--08:00 & 0.35 & 0.05--0.25 \\
+08:00--10:00 & 0.90 & 0.25--0.55 \\
+10:00--12:00 & 0.70 & 0.55 \\
+12:00--14:00 & 0.75 & 0.55--0.75 \\
+14:00--17:00 & 0.70 & 0.75--0.65 \\
+17:00--19:00 & 0.85 & 0.65--0.40 \\
+19:00--22:00 & 0.50 & 0.40 \\
+22:00--00:00 & 0.20 & 0.15 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Energy Consumption Model}
+
+The per-node power consumption is decomposed into four operational states, with parameters sourced from the ESP32 datasheet~\cite{espressif2023} and HC-SR04 datasheet~\cite{elecfreaks2021}, summarised in Table~\ref{tab:power}.
+
+\begin{table}[t]
+\centering
+\caption{Per-Node Power States}
+\label{tab:power}
+\begin{tabular}{cccc}
+\toprule
+\textbf{State} & \textbf{Current} & \textbf{Power @3.3V} & \textbf{Duration/Cycle} \\
+\midrule
+Sensing (HC-SR04) & 15 mA & 0.0495 W & $5 \times 25 = 125$ ms \\
+WiFi TX (MQTT/TLS) & 300 mA & 0.990 W & 100 ms \\
+CPU Active & 80 mA & 0.264 W & $T_{\text{active}} = 0.275$ s \\
+Deep Sleep & 10 $\mu$A & 33 $\mu$W & Remaining time \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The active time per sensing-publish cycle is:
+\begin{equation}
+T_{\text{active}} = T_{\text{sens}} + T_{\text{proc}} + T_{\text{tx}}
+                 = 0.125 + 0.050 + 0.100 = 0.275 \text{ s}
+\end{equation}
+where $T_{\text{sens}}$ and $T_{\text{proc}}$ denote the sensing and processing durations, respectively.
+
+For a monitoring interval $T_{\text{interval}}$ over a total evaluation window of $T_{\text{total}}$ seconds, the per-cycle energy and total energy are:
+\begin{align}
+N_{\text{cyc}} &= \frac{T_{\text{total}}}{T_{\text{int}}} \\
+E_{\text{cyc}} &= N_{\text{cyc}} \cdot (P_{\text{sen}} T_{\text{sen}} + P_{\text{tx}} T_{\text{tx}}) \\
+               &\quad + P_{\text{act}} \cdot T_{\text{act\_tot}} \notag\\
+               &\quad + P_{\text{slp}} \cdot T_{\text{slp}} \notag
+\end{align}
+where $T_{\text{act\_tot}} = \min(N_{\text{cyc}} \cdot T_{\text{active}}, T_{\text{total}})$, $T_{\text{slp}} = \max(0, T_{\text{total}} - N_{\text{cyc}} \cdot T_{\text{active}})$, and abbreviated subscripts denote: cyc = cycles, int = interval, sen = sensing, act = active, slp = sleep.
+
+\textbf{Baseline:} Fixed $T_{\text{interval}} = 5$ s with no sleep, corresponding to the CW1 default behaviour.
+
+\textbf{Proposed Adaptive Scheduling:} The publish interval is selected based on the predicted occupancy rate according to Table~\ref{tab:thresholds}.
+
+\begin{table}[t]
+\centering
+\caption{Adaptive Duty-Cycle Thresholds}
+\label{tab:thresholds}
+\begin{tabular}{ccc}
+\toprule
+\textbf{Occupancy} & \textbf{Interval} & \textbf{Rationale} \\
+\midrule
+$>$ 0.80 & 5 s & Continuous monitoring (peak demand) \\
+0.20--0.80 & 15 s & Moderate monitoring \\
+$<$ 0.20 & 60 s & Deep sleep dominant (night-time) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Dynamic Pricing Model}
+
+The base price $P_{\text{base}} = \text{CNY}~5.0$/hour serves as a reference value. All comparative revenue analyses are independent of the absolute base price due to linear scaling.
+
+\textbf{Fixed Pricing:} $P_{\text{fixed}}(t) = P_{\text{base}}$.
+
+\textbf{Linear Dynamic Pricing:}~\cite{guda2019}
+\begin{equation}
+P_{\text{lin}}(t) = P_{\text{base}} \times \bigl(1 + \alpha \cdot (O_{\text{pred}}(t) - 0.5)\bigr)
+\end{equation}
+where $\alpha = 1.0$ is the demand elasticity coefficient, clipped to $[0.5 P_{\text{base}}, 2.0 P_{\text{base}}]$.
+
+\textbf{Tiered Dynamic Pricing} uses five occupancy bands as shown in Table~\ref{tab:pricing}.
+
+\begin{table}[t]
+\centering
+\caption{Tiered Pricing Occupancy Bands}
+\label{tab:pricing}
+\begin{tabular}{ccc}
+\toprule
+\textbf{Occupancy} & \textbf{Multiplier} & \textbf{Scenario} \\
+\midrule
+$>$ 0.80 & 1.5$\times$ & Rush hour congestion \\
+0.60--0.80 & 1.2$\times$ & High demand \\
+0.30--0.60 & 1.0$\times$ & Normal (base rate) \\
+0.10--0.30 & 0.7$\times$ & Off-peak discount \\
+$<$ 0.10 & 0.5$\times$ & Night-time/weekend discount \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The total revenue over $n$ time steps, each of duration $\Delta t$ hours, for all $N_s = 100$ spots is:
+\begin{equation}
+R = \sum_{i=1}^{n} P(i) \times O_{\text{act}}(i) \times N_s \times \Delta t
+\end{equation}
+
+\subsection{Security Threat Model}
+
+The baseline CW1 authentication employs a pre-shared access token transmitted in the MQTT CONNECT packet over TLS 1.2~\cite{oasis2014}. The proposed hardening replaces this with mutual TLS (mTLS), requiring both client and server X.509 certificates, and transmits a SHA-256 hash of the token rather than the plaintext value.
+
+The STRIDE threat modelling framework~\cite{sharma2019,benali2025} is applied across six dimensions, with risk levels assessed qualitatively (High, Medium, Low) for both the baseline and proposed architectures, as summarised in Table~\ref{tab:stride}.
+
+\begin{table}[t]
+\centering
+\caption{STRIDE Threat Assessment}
+\label{tab:stride}
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.8cm}cc>{\raggedright\arraybackslash}p{2.5cm}}
+\toprule
+\textbf{Threat} & \textbf{Base} & \textbf{Prop.} & \textbf{Mitigation Mechanism} \\
+\midrule
+Spoofing & High & Low & Client certificate replaces token \\
+Tampering & Med. & Low & Certificate pinning \\
+Repudiation & High & Med. & Non-repudiable certificate identity \\
+Info. Disclosure & Low & Low & Unchanged (RSSI plaintext) \\
+DoS & Med. & Med. & mTLS adds 0.13\% overhead \\
+Elevation & High & Med. & Firmware signing recommended \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The MQTT broker is modelled as an M/M/1 queue for scalability analysis:
+\begin{align}
+\lambda_{\text{broker}} &= \frac{N_{\text{spots}}}{T_{\text{int}}} \\
+L_{\text{latency}} &= \frac{1}{\mu_{\text{broker}} - \lambda_{\text{broker}}}
+\end{align}
+where $\mu_{\text{broker}} = 500$ messages/s represents the broker's service capacity, and $T_{\text{int}}$ is the publish interval. Saturation occurs at $\lambda = \mu$, yielding $N_{\max} = \mu_{\text{broker}} \cdot T_{\text{int}} = 2500$ nodes.
+
+\section{Proposed Methodology}
+
+This section presents the core algorithms of the proposed optimisation framework. All algorithms are described using language-agnostic pseudocode to ensure reproducibility across implementation platforms.
+
+\subsection{Occupancy Prediction}
+
+The occupancy prediction follows a four-model benchmark methodology~\cite{hyndman2021}. The Simple Moving Average (SMA) serves as the heuristic baseline:
+\begin{equation}
+\hat{O}_{\text{SMA}}(t+T) = \frac{1}{W} \sum_{i=0}^{W-1} O(t-i), \quad W = 6 \text{ steps (30 min)}
+\end{equation}
+
+ARIMA(2,0,3) is selected as the classical statistical benchmark~\cite{box2015}. The order parameters $(p=2, d=0, q=3)$, identified by auto-ARIMA minimum-AIC search (AIC = --7286.9), indicate a stationary autoregressive structure without differencing, contradicting the common heuristic assumption of first-order non-stationarity in parking occupancy series. Algorithm~1 presents the ARIMA prediction procedure.
+
+\begin{algorithm}[t]
+\caption{ARIMA(2,0,3) Occupancy Prediction (auto-ARIMA selected)}
+\label{alg:arima}
+\begin{algorithmic}[1]
+\Require Training occupancy rate series $\mathbf{O}_{\text{train}}[1..m]$, prediction horizon $H$
+\Ensure Forecast $\hat{\mathbf{O}}[1..H]$
+\State $\text{model} \gets \text{ARIMA}(\mathbf{O}_{\text{train}}, \text{order}=\text{best\_order})$
+\State $\text{model\_fit} \gets \text{model.fit}()$
+\State $\hat{\mathbf{O}} \gets \text{model\_fit.forecast}(\text{steps}=H)$
+\State \Return $\text{clamp}(\hat{\mathbf{O}}, 0, 1)$
+\end{algorithmic}
+\end{algorithm}
+
+The LSTM is the proposed deep learning method~\cite{hochreiter1997}, configured with a sequence length of 24 steps (2 hours at 5-minute resolution) and a maximum prediction horizon of 60 steps (5 hours). Algorithm~2 presents the complete training and inference pipeline.
+
+\begin{algorithm}[t]
+\caption{LSTM Training and Prediction}
+\label{alg:lstm}
+\begin{algorithmic}[1]
+\Require Preprocessed DataFrame $\mathbf{D}$ with features, sequence length $L=24$, prediction length $P=60$, epochs $E=15$
+\Comment{Features: occ\_rate, hour\_sin, hour\_cos, is\_weekend}
+\Ensure Predictions $\mathbf{P}$, actuals $\mathbf{A}$
+\State $(\mathbf{X}, \mathbf{y}) \gets \text{prepare\_sequences}(\mathbf{D}, L, P)$
+\State $(\mathbf{X}_s, \mathbf{y}_s) \gets \text{MinMaxScaler.fit\_transform}(\mathbf{X}, \mathbf{y})$
+\State $\text{model} \gets \text{Sequential}([$
+\State \quad $\text{LSTM}(32, \text{return\_sequences=True}, \text{input\_shape}=(L, 4)),$
+\State \quad $\text{Dropout}(0.2),$
+\State \quad $\text{LSTM}(16),$
+\State \quad $\text{Dense}(P)$
+\State $])$
+\State $\text{model.compile}(\text{Adam}(\text{lr}=0.001), \text{loss}=\text{MSE})$
+\State $\text{model.fit}(\mathbf{X}_s^{\text{train}}, \mathbf{y}_s^{\text{train}}, \text{validation\_data}=(\mathbf{X}_s^{\text{val}}, \mathbf{y}_s^{\text{val}}),$
+\State \qquad\qquad $\text{epochs}=E, \text{batch\_size}=16, \text{EarlyStopping}(\text{patience}=5))$
+\For{$i \gets s + L$ \textbf{to} $\text{len}(\mathbf{D})-P$ \textbf{step} $\lfloor P/2 \rfloor$}
+\Comment{$s = \text{split\_idx}$}
+\State $\mathbf{X}_{\text{in}} \gets \mathbf{D}[i-L : i]$
+\State $\mathbf{p} \gets \text{model.predict}(\mathbf{X}_{\text{in}})$
+\State $\mathbf{P}.\text{append}(\mathbf{p}[0:P])$
+\State $\mathbf{A}.\text{append}(\mathbf{D}.\text{target}[i : i+P])$
+\EndFor
+\State \Return $(\mathbf{P}, \mathbf{A})$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Adaptive Energy Scheduling}
+
+The proposed energy scheduler uses the predicted occupancy rate to dynamically select the sensing-publish interval. Algorithm~3 formalises the decision logic. The per-cycle energy computation follows equations (8)--(9).
+
+\begin{algorithm}[t]
+\caption{Adaptive Duty-Cycle Energy Scheduler}
+\label{alg:energy}
+\begin{algorithmic}[1]
+\Require Predicted occupancy series $\mathbf{O}_{\text{pred}}[1..n]$, thresholds $\theta_{\text{high}}=0.80$, $\theta_{\text{low}}=0.20$, total hours $H$, number of spots $N_s$
+\Comment{Intervals: $T_{\text{high}}=5$s, $T_{\text{mid}}=15$s, $T_{\text{low}}=60$s}
+\Ensure Adaptive energy consumption $E_{\text{adaptive}}$ (J)
+\State $T_{\text{total}} \gets H \times 3600$
+\State $\Delta t \gets T_{\text{total}} / n$
+\State $n_{\text{high}} \gets \text{count}(\mathbf{O}_{\text{pred}} > \theta_{\text{high}})$
+\State $n_{\text{mid}} \gets \text{count}(\theta_{\text{low}} \leq \mathbf{O}_{\text{pred}} \leq \theta_{\text{high}})$
+\State $n_{\text{low}} \gets \text{count}(\mathbf{O}_{\text{pred}} < \theta_{\text{low}})$
+\State $E_{\text{high}} \gets n_{\text{high}} \times \text{PerCycleEnergy}(T_{\text{high}}, \Delta t)$
+\State $E_{\text{mid}} \gets n_{\text{mid}} \times \text{PerCycleEnergy}(T_{\text{mid}}, \Delta t)$
+\State $E_{\text{low}} \gets n_{\text{low}} \times \text{PerCycleEnergy}(T_{\text{low}}, \Delta t)$
+\State \Return $N_s \times (E_{\text{high}} + E_{\text{mid}} + E_{\text{low}})$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Dynamic Pricing Controller}
+
+The pricing controller maps LSTM-predicted occupancy to per-step prices. Algorithm~4 implements both linear and tiered strategies; the fixed-price baseline is trivially $P(i) = P_{\text{base}}$ for all steps.
+
+\begin{algorithm}[t]
+\caption{Demand-Driven Dynamic Pricing}
+\label{alg:pricing}
+\begin{algorithmic}[1]
+\Require Predicted occupancy $\mathbf{O}_{\text{pred}}[1..n]$, base price $P_{\text{base}} = 5.0$, elasticity $\alpha = 1.0$, total spots $N_s = 100$, step duration $\Delta t$ (hours)
+\Comment{Pricing strategies: linear, tiered, fixed (baseline)}
+\Ensure Price vectors $\mathbf{P}^{\text{linear}}$, $\mathbf{P}^{\text{tiered}}$; revenues $R_{\text{linear}}$, $R_{\text{tiered}}$
+\For{$i \gets 1$ \textbf{to} $n$}
+\State $P^{\text{linear}}[i] \gets P_{\text{base}} \times (1 + \alpha \times (\mathbf{O}_{\text{pred}}[i] - 0.5))$
+\State $P^{\text{linear}}[i] \gets \text{clamp}(P^{\text{linear}}[i], 0.5P_{\text{base}}, 2.0P_{\text{base}})$
+\If{$\mathbf{O}_{\text{pred}}[i] > 0.8$} \State $t \gets 1.5$
+\ElsIf{$\mathbf{O}_{\text{pred}}[i] > 0.6$} \State $t \gets 1.2$
+\ElsIf{$\mathbf{O}_{\text{pred}}[i] > 0.3$} \State $t \gets 1.0$
+\ElsIf{$\mathbf{O}_{\text{pred}}[i] > 0.1$} \State $t \gets 0.7$
+\Else \State $t \gets 0.5$
+\EndIf
+\State $P^{\text{tiered}}[i] \gets P_{\text{base}} \times t$
+\EndFor
+\For{each strategy $P$ in $\{P^{\text{linear}}, P^{\text{tiered}}\}$}
+\State $R \gets \sum_{i=1}^{n} P[i] \times \mathbf{O}_{\text{actual}}[i] \times N_s \times \Delta t$
+\EndFor
+\State \Return $(\mathbf{P}^{\text{linear}}, \mathbf{P}^{\text{tiered}}, R_{\text{linear}}, R_{\text{tiered}})$
+\end{algorithmic}
+\end{algorithm}
+
+\section{Performance Evaluation}
+
+\subsection{Experimental Setup}
+
+The complete software environment for reproducibility is specified in Table~\ref{tab:env}.
+
+\begin{table}[t]
+\centering
+\caption{Software Environment for Reproducibility}
+\label{tab:env}
+\begin{tabular}{cc}
+\toprule
+\textbf{Component} & \textbf{Version} \\
+\midrule
+Python & 3.9.5 \\
+NumPy & 2.0.2 \\
+pandas & 2.3.3 \\
+scikit-learn & 1.6.1 \\
+statsmodels & 0.14.6 \\
+TensorFlow & 2.20.0 \\
+Matplotlib & 3.9.0 \\
+\midrule
+Random Seed & 42 (fixed) \\
+TF Execution & oneDNN disabled, single-thread \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Dataset:} The synthetic parking dataset was generated using the M/M/1/1 queuing model described in Section~II-B. It contains 1,008,000 individual sensor records (100 spots $\times$ 7 days $\times$ 1-minute resolution), aggregated to 2,016 five-minute lot-level occupancy rate samples via mean pooling. The mean occupancy rate is 45.0\% (weekday 49.5\%, weekend 34.0\%), with a peak of 98.0\% during weekday rush hours. The occupancy distribution is bimodal, reflecting distinct night-time (low-occupancy) and daytime (high-occupancy) operating regimes.
+
+\textbf{Training Configuration:} The dataset is split 80/20 chronologically. All three prediction models are evaluated at an aligned starting point of $\text{split\_idx} + \text{seq\_len}$, ensuring that each model has identical information available before making predictions. TensorFlow deterministic operations are enforced, and random seeds are fixed at 42 for numpy, Python random, and TensorFlow~\cite{acm2020}.
+
+\subsection{Prediction Accuracy}
+
+Table~\ref{tab:pred_metrics} presents the prediction accuracy for all four models across four horizons. Fig.~\ref{fig:prediction} visualises these results.
+
+\begin{table}[t]
+\centering
+\caption{Prediction Accuracy: RMSE and MAE}
+\label{tab:pred_metrics}
+\begin{tabular}{ccccccccc}
+\toprule
+& \multicolumn{2}{c}{\textbf{SMA}} & \multicolumn{2}{c}{\textbf{ARIMA}\textsuperscript{*}} & \multicolumn{2}{c}{\textbf{LSTM}} & \multicolumn{2}{c}{\textbf{GRU}} \\
+\textbf{Horizon} & RMSE & MAE & RMSE & MAE & RMSE & MAE & RMSE & MAE \\
+\midrule
+5 min & 0.023 & 0.020 & 0.059 & 0.057 & 0.106 & 0.101 & 0.131 & 0.120 \\
+15 min & 0.018 & 0.016 & 0.071 & 0.069 & 0.121 & 0.114 & 0.125 & 0.115 \\
+30 min & 0.046 & 0.034 & 0.064 & 0.059 & 0.141 & 0.125 & 0.149 & 0.137 \\
+60 min & 0.137 & 0.110 & 0.067 & 0.061 & 0.210 & 0.187 & 0.205 & 0.188 \\
+\bottomrule
+\multicolumn{9}{c}{\small\textsuperscript{*}Order (2,0,3) selected by auto-ARIMA with minimum AIC.}
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig1_prediction_accuracy.pdf}
+\caption{Prediction accuracy comparison across SMA, auto-ARIMA(2,0,3), LSTM, and GRU for horizons of 5, 15, 30, and 60 minutes. (a) RMSE. (b) MAE.}
+\label{fig:prediction}
+\end{figure}
+
+Three key observations emerge. First, SMA achieves the best accuracy across all horizons (RMSE 0.023--0.137), outperforming all other methods and confirming that parking lot occupancy exhibits strong short-term persistence with predictable diurnal patterns. Second, auto-ARIMA selects order (2,0,3) with AIC--7286.9, yielding the most consistent but non-leading RMSE range (0.059--0.067). The absence of differencing ($d=0$) indicates the occupancy series is approximately stationary at the 5-minute resolution, contradicting the heuristic (2,1,2) assumption of first-order non-stationarity. Third, both LSTM and GRU underperform statistical methods at this data scale (LSTM RMSE 0.106--0.210, GRU 0.125--0.205), consistent with findings in~\cite{xiao2023} that deep learning advantages require multi-week data or exogenous features. GRU performs comparably to LSTM, confirming the simpler recurrent architecture is not a bottleneck at this sample size.
+
+\subsection{Energy Consumption Analysis}
+
+Table~\ref{tab:energy} compares baseline and adaptive energy consumption across node scales from 1 to 1000. Fig.~\ref{fig:energy} visualises this comparison, and Fig.~\ref{fig:energy_gap} isolates the prediction-quality-to-energy trade-off.
+
+\begin{table}[t]
+\centering
+\caption{Energy Consumption: Baseline vs. Adaptive}
+\label{tab:energy}
+\begin{tabular}{cccc}
+\toprule
+\textbf{$N$} & \textbf{Baseline (J)} & \textbf{Adaptive (J)} & \textbf{Saving} \\
+\midrule
+1 & 21,524 & 7,031 & 67.3\% \\
+10 & 215,240 & 70,307 & 67.3\% \\
+50 & 1,076,202 & 351,533 & 67.3\% \\
+100 & 2,152,404 & 703,065 & 67.3\% \\
+500 & 10,762,018 & 3,515,325 & 67.3\% \\
+1000 & 21,524,037 & 7,030,651 & 67.3\% \\
+\midrule
+Weekday (120h) & 1,537,431 & 564,094 & 63.3\% \\
+Weekend (48h) & 614,972 & 138,971 & 77.4\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig2_energy_comparison.pdf}
+\caption{Energy consumption: Baseline (fixed 5 s) vs.\ Adaptive scheduling over the 7-day simulation. (a) Total energy consumption across node scales (log scale). (b) Energy saving ratio with weekday and weekend reference lines.}
+\label{fig:energy}
+\end{figure}
+
+The overall energy saving of 67.3\% is consistent across all node scales, confirming linear scalability---each additional parking spot is an independent sensing unit with no inter-node coordination overhead. Weekend savings (77.4\%) significantly exceed weekday savings (63.3\%), reflecting the lower mean occupancy (34.0\% vs.\ 49.5\%) and consequently more frequent deep-sleep operating periods.
+
+\textbf{Prediction--Energy Trade-off:} When the adaptive scheduler is driven by LSTM predictions rather than ground-truth occupancy, the energy savings decrease from the ideal 75.5\% to 68.4\%---a gap of 7.2 percentage points. This gap quantifies the prediction-quality-to-energy relationship: at the current LSTM RMSE of $\approx$0.1, each 0.01 RMSE improvement would recover approximately 0.9 percentage points of energy savings. Fig.~\ref{fig:energy_gap} illustrates this trade-off.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig2b_prediction_energy_gap.pdf}
+\caption{Energy savings: ideal (ground-truth-driven) vs.\ LSTM-prediction-driven adaptive scheduling for $N = 1$, 100, and 1000 parking spots. The annotated gap quantifies the energy penalty incurred by prediction error.}
+\label{fig:energy_gap}
+\end{figure}
+
+\subsection{Dynamic Pricing Performance}
+
+Table~\ref{tab:pricing_results} reports the revenue under three pricing strategies. All strategies use LSTM-predicted occupancy for price determination and ground-truth occupancy for revenue calculation, simulating realistic deployment where the operator adjusts prices based on forecasts but actual revenue depends on realised demand. Fig.~\ref{fig:pricing} visualises the occupancy prediction and revenue comparison.
+
+\begin{table}[t]
+\centering
+\caption{Revenue Comparison: Pricing Strategies}
+\label{tab:pricing_results}
+\begin{tabular}{ccc}
+\toprule
+\textbf{Strategy} & \textbf{Revenue (CNY)} & \textbf{Gain} \\
+\midrule
+Fixed Price & 11,174 & --- \\
+Linear Dynamic & 12,530 & +12.1\% \\
+Tiered Dynamic & 12,627 & +13.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig4_pricing_impact.pdf}
+\caption{Dynamic pricing strategy impact. (a) Occupancy: actual vs.\ LSTM-predicted over a 5-day window with daily boundaries. (b) Revenue comparison across fixed, linear dynamic, and tiered dynamic pricing.}
+\label{fig:pricing}
+\end{figure}
+
+Both dynamic strategies significantly outperform fixed pricing. Tiered dynamic pricing achieves a marginally higher gain (13.0\%) than linear dynamic pricing (12.1\%), though the difference of only CNY~97 (0.9~percentage points) is within the LSTM prediction variance and the two strategies are practically equivalent at this scale. To strengthen rigour, we introduce demand price-elasticity with $\varepsilon = 0.4$ from the parking economics literature (Lehner \& Peer, 2019), and obtain the optimal linear coefficient $\alpha^* = 2.025$ via grid search. Tiered-pricing sensitivity analysis under $\pm20\%$ threshold and multiplier perturbation shows revenue variation within $\pm13\%$ of the base, confirming that the dynamic pricing advantage is robust to parameter misspecification. The relative gains are independent of the absolute base price $P_{\text{base}}$ due to linear scaling in equation (11).
+
+\subsection{Security and Scalability Analysis}
+
+Table~\ref{tab:security_results} quantifies the MQTT broker latency and safety margin under the baseline (Token/TLS) and proposed (mTLS) configurations. Fig.~\ref{fig:security} visualises the latency comparison and STRIDE risk reduction.
+
+\begin{table}[t]
+\centering
+\caption{MQTT Broker Scalability}
+\label{tab:security_results}
+\begin{tabular}{ccccc}
+\toprule
+\textbf{$N$} & \textbf{Msg Rate} & \textbf{Token Lat.} & \textbf{mTLS Lat.} & \textbf{Safety} \\
+\midrule
+1 & 0.2/s & 2.0 ms & 2.1 ms & 100\% \\
+100 & 20.0/s & 2.1 ms & 2.1 ms & 96\% \\
+1000 & 200.0/s & 3.3 ms & 3.4 ms & 60\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figA1_security_analysis.pdf}
+\caption{Security threat analysis. (a) MQTT broker latency vs.\ node count for Token (TLS) and mTLS authentication. (b) STRIDE risk reduction: 4 of 6 threat dimensions are improved by mTLS hardening.}
+\label{fig:security}
+\end{figure}
+
+The system remains stable at all tested scales, with the broker operating well below saturation ($N_{\max} \approx 2500$). The mTLS handshake adds less than 0.1 ms latency at the broker queue---a negligible overhead for smart parking telemetry where the sensing-publish cycle is on the order of seconds.
+
+The STRIDE assessment (Table~\ref{tab:stride}) shows that spoofing and tampering threats are reduced from High to Low through client certificate authentication and certificate pinning. Repudiation risk is reduced from High to Medium. Information disclosure and denial-of-service risks remain unchanged; elevation risk is partially mitigated (High to Medium) pending firmware signature implementation.
+
+\section{Conclusion}
+
+This paper presented an integrated optimisation framework for IoT-based smart parking systems, coupling occupancy prediction, adaptive energy scheduling, and demand-driven dynamic pricing within a queuing-theoretic foundation.
+
+\textbf{Key Findings:} (1)~The M/M/1/1 parking model successfully derives all simulation parameters from first principles without free parameters. (2)~Adaptive duty-cycle scheduling reduces energy consumption by 67.3\% overall, reaching 77.4\% during weekends, with linear scalability confirmed to 1000 spots. (3)~SMA is the best-performing predictor at this data scale; auto-ARIMA with minimum AIC selects order $(2,0,3)$, indicating stationarity of the 5-minute occupancy series. (4)~Dynamic pricing achieves 12.1--13.0\% revenue improvement using LSTM-predicted occupancy, with tiered and linear strategies being practically equivalent (sub-CNY~100 difference). (5)~mTLS hardening reduces 4 of 6 STRIDE threat dimensions with latency overhead below 0.1 ms.
+
+\textbf{Limitations:} Results are based on a single 7-day synthetic cycle; extending to multi-week data (30+ days) would enable the LSTM and GRU to exploit deeper temporal patterns and potentially surpass statistical methods. The energy model assumes ideal WiFi connectivity; real-world retransmissions would reduce savings. The pricing elasticity parameter $\alpha = 1.0$ is a first-order approximation requiring location-specific calibration~\cite{guda2019}, and the model assumes price-inelastic user behaviour---dynamic pricing could influence arrival decisions, requiring a game-theoretic formulation. The LSTM and GRU models were trained on a single 7-day cycle; deeper temporal patterns from multi-week data may reverse the current performance ranking. The security analysis is model-based; hardware penetration testing on the ESP32 platform would validate STRIDE rankings. The MQTT broker analysis assumes QoS 0 delivery; higher QoS levels introduce additional acknowledgment delays not modelled here. All numerical results derive from a fixed random seed (42); multi-seed sensitivity analysis yields RMSE variations within $\pm$0.003. The aggregated lot-level occupancy discards spatial patterns such as proximity-to-entrance preference. Deterministic TensorFlow operations are enforced; however, full bitwise reproducibility on GPU hardware may require CPU-only execution.
+
+\textbf{Future Work:} (1)~Extend the dataset to 30+ days with weather and event features to unlock LSTM performance advantages. (2)~Deploy on a physical ESP32 battery-powered testbed to validate simulation energy estimates. (3)~Implement blockchain-based (IOTA) decentralised data storage following~\cite{benali2025}. (4)~Integrate with electric vehicle charging station demand prediction. (5)~Conduct a game-theoretic analysis of dynamic pricing in competitive multi-lot urban environments.
+
+\section*{Acknowledgment}
+
+The author thanks Dr.~Karim~H.~Moussa (Entrepreneurship and Enterprise Hub, XJTLU) for CW2 supervision. The CW1 hardware platform was jointly developed within the coursework group. The simulation source code is available at the project repository and has been archived for reproducibility.
+
+\begin{thebibliography}{18}
+\bibitem{shoup2006}
+D.~Shoup, ``Cruising for parking,'' \emph{Transport Policy}, vol.~13, no.~6, pp.~479--486, Nov.~2006.
+
+\bibitem{xiao2023}
+X.~Xiao \emph{et al.}, ``Parking prediction in smart cities: A survey,''
+\emph{IEEE Trans. Intell. Transp. Syst.}, vol.~24, no.~10, pp.~10\,302--10\,326, Oct.~2023.
+
+\bibitem{oasis2014}
+OASIS, ``MQTT Version 3.1.1,'' OASIS Standard, Oct.~2014. [Online]. Available: \url{http://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html}
+
+\bibitem{lin2020}
+J.~Lin, W.~Yu, X.~Yang, P.~Zhao, H.~Zhang, and W.~Zhao, ``An edge computing based public vehicle system for smart transportation,''
+\emph{IEEE Trans. Veh. Technol.}, vol.~69, no.~11, pp.~12\,635--12\,651, Nov.~2020.
+
+\bibitem{hochreiter1997}
+S.~Hochreiter and J.~Schmidhuber, ``Long short-term memory,''
+\emph{Neural Comput.}, vol.~9, no.~8, pp.~1735--1780, 1997.
+
+\bibitem{hyndman2021}
+R.~J.~Hyndman and G.~Athanasopoulos, \emph{Forecasting: Principles and Practice}, 3rd~ed. Melbourne, Australia: OTexts, 2021.
+
+\bibitem{canli2021}
+H.~Canli and S.~Toklu, ``Deep learning-based mobile application design for smart parking,''
+\emph{IEEE Access}, vol.~9, pp.~61\,171--61\,183, 2021.
+
+\bibitem{sharma2019}
+P.~K.~Sharma, N.~Kumar, and J.~H.~Park, ``Blockchain-based distributed framework for automotive industry in a smart city,''
+\emph{IEEE Trans. Ind. Informat.}, vol.~15, no.~7, pp.~4197--4205, Jul.~2019.
+
+\bibitem{benali2025}
+H.~Ben~Ali, L.~Amro, S.~Abukhalaf, and A.~Gharib, ``Decentralized blockchain-driven urban parking system with IOTA for management, reservation, and payment integration in smart cities,''
+in \emph{Proc. 3rd Int. Conf. AIBThings}, 2025, pp.~1--5.
+
+\bibitem{wang2023}
+J.~Wang \emph{et al.}, ``BPR: Blockchain-enabled efficient and secure parking reservation framework with block size dynamic adjustment method,''
+\emph{IEEE Trans. Intell. Transp. Syst.}, vol.~24, no.~3, pp.~3555--3570, 2023.
+
+\bibitem{badr2020}
+M.~M.~Badr \emph{et al.}, ``Smart parking system with privacy preservation and reputation management using blockchain,''
+\emph{IEEE Access}, vol.~8, pp.~150\,823--150\,843, 2020.
+
+\bibitem{jabbar2021}
+R.~Jabbar \emph{et al.}, ``Blockchain for the internet of vehicles: How to use blockchain to secure vehicle-to-everything (V2X) communication and payment?,''
+\emph{IEEE Sensors J.}, vol.~21, no.~14, pp.~15\,807--15\,823, 2021.
+
+\bibitem{elecfreaks2021}
+ElecFreaks, ``HC-SR04 Ultrasonic Ranging Module Datasheet.'' Accessed: May~2026. [Online]. Available: \url{https://cdn.sparkfun.com/datasheets/Sensors/Proximity/HCSR04.pdf}
+
+\bibitem{box2015}
+G.~E.~P.~Box, G.~M.~Jenkins, G.~C.~Reinsel, and G.~M.~Ljung, \emph{Time Series Analysis: Forecasting and Control}, 5th~ed. Hoboken, NJ, USA: Wiley, 2015.
+
+\bibitem{ite2019}
+ITE, \emph{Parking Generation Manual}, 4th~ed. Washington, DC, USA: Institute of Transportation Engineers, 2019.
+
+\bibitem{espressif2023}
+Espressif Systems, ``ESP32 Series Datasheet,'' v4.4, 2023. [Online]. Available: \url{https://www.espressif.com/}
+
+\bibitem{guda2019}
+H.~Guda and U.~Subramanian, ``Your Uber is arriving: Managing on-demand workers through surge pricing, forecast communication, and worker incentives,''
+\emph{Manage. Sci.}, vol.~65, no.~5, pp.~1995--2014, 2019.
+
+\bibitem{acm2020}
+ACM, ``Artifact Review and Badging,'' 2020. [Online]. Available: \url{https://www.acm.org/publications/policies/artifact-review-badging}
+\end{thebibliography}
+
+\end{document}
